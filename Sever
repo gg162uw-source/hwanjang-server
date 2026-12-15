@@ -1,0 +1,48 @@
+const http=require("http"),crypto=require("crypto");
+const rooms=new Map(),EV=["chat","feat","kill"];let n=0;
+const srv=http.createServer((q,s)=>s.end("ok"));
+function frame(s){const b=Buffer.from(s),l=b.length;let h;
+ if(l<126)h=Buffer.from([0x81,l]);
+ else if(l<65536){h=Buffer.alloc(4);h[0]=0x81;h[1]=126;h.writeUInt16BE(l,2)}
+ else{h=Buffer.alloc(10);h[0]=0x81;h[1]=127;h.writeBigUInt64BE(BigInt(l),2)}
+ return Buffer.concat([h,b])}
+srv.on("upgrade",(req,sock)=>{
+ const u=new URL(req.url,"http://x"),key=req.headers["sec-websocket-key"];
+ const code=(u.searchParams.get("room")||"").toUpperCase().replace(/[^A-Z0-9]/g,"").slice(0,10);
+ if(!key||!code)return sock.destroy();
+ let R=rooms.get(code);if(!R){R={c:new Map(),st:Object.create(null),dirty:0};rooms.set(code,R)}
+ if(R.c.size>=30)return sock.destroy();
+ const acc=crypto.createHash("sha1").update(key+"258EAFA5-E914-47DA-95CA-C5AB0DC85B11").digest("base64");
+ sock.write("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: "+acc+"\r\n\r\n");
+ const id="p"+(++n).toString(36)+Math.random().toString(36).slice(2,6);
+ const w={send:s=>{if(!sock.destroyed)sock.write(frame(s))}};
+ R.c.set(id,w);w.send(JSON.stringify({k:"hi",id}));
+ let buf=Buffer.alloc(0),cnt=0,t0=Date.now();
+ const gone=()=>{if(!R.c.has(id))return;R.c.delete(id);delete R.st[id];R.dirty=1;if(!R.c.size)rooms.delete(code)};
+ const onmsg=raw=>{
+  if(Date.now()-t0>1000){t0=Date.now();cnt=0}if(++cnt>40)return;
+  let m;try{m=JSON.parse(raw)}catch(e){return}
+  if(!m)return;
+  if(m.k==="p"&&m.d&&typeof m.d==="object"){R.st[id]=m.d;R.dirty=1}
+  else if(m.k==="e"&&EV.includes(m.t)){const s=JSON.stringify({k:"e",f:id,t:m.t,d:m.d});R.c.forEach((x,i)=>{if(i!==id)x.send(s)})}
+ };
+ sock.on("data",d=>{
+  buf=Buffer.concat([buf,d]);
+  while(buf.length>=2){
+   const op=buf[0]&15,mk=(buf[1]&128)?4:0;let len=buf[1]&127,off=2;
+   if(len===127)return sock.destroy();
+   if(len===126){if(buf.length<4)return;len=buf.readUInt16BE(2);off=4}
+   if(len>8192)return sock.destroy();
+   if(buf.length<off+mk+len)return;
+   let p=Buffer.from(buf.slice(off+mk,off+mk+len));
+   if(mk){const k=buf.slice(off,off+4);for(let i=0;i<p.length;i++)p[i]^=k[i&3]}
+   buf=buf.slice(off+mk+len);
+   if(op===8){sock.end();return}
+   if(op===9)sock.write(Buffer.concat([Buffer.from([0x8A,p.length]),p]));
+   else if(op===1)onmsg(p.toString());
+  }
+ });
+ sock.on("close",gone);sock.on("error",()=>{sock.destroy();gone()});
+});
+setInterval(()=>rooms.forEach(R=>{if(!R.dirty)return;R.dirty=0;const s=JSON.stringify({k:"s",s:R.st});R.c.forEach(w=>w.send(s))}),120);
+srv.listen(process.env.PORT||8080,()=>console.log("listening"));
